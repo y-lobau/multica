@@ -2677,8 +2677,12 @@ func prepareCommentRecovery(content string, pending []pendingAttachment) (dir st
 		return dir, err
 	}
 	for i, att := range pending {
-		name := fmt.Sprintf("%03d-%s", i+1, filepath.Base(att.path))
-		if err = os.WriteFile(filepath.Join(attachmentsDir, name), att.data, 0600); err != nil {
+		// Keep the ordinal separate so a maximum-length basename still fits.
+		attachmentDir := filepath.Join(attachmentsDir, fmt.Sprintf("%03d", i+1))
+		if err = os.Mkdir(attachmentDir, 0700); err != nil {
+			return dir, err
+		}
+		if err = os.WriteFile(filepath.Join(attachmentDir, filepath.Base(att.path)), att.data, 0600); err != nil {
 			return dir, err
 		}
 	}
