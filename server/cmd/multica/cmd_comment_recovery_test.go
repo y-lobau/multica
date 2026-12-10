@@ -19,22 +19,32 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 	const issueID = "11111111-1111-4111-8111-111111111111"
 	const parentID = "22222222-2222-4222-8222-222222222222"
 	const body = "Evidence: Belarusian прывітанне\nLiteral \\n stays literal."
+	longName := strings.Repeat("a", 251) + ".txt"
 	for _, tc := range []struct {
 		name       string
 		status     int
 		failUpload bool
+		filenames  []string
 	}{
-		{"deleted upload", http.StatusConflict, false},
-		{"expired credential", http.StatusUnauthorized, false},
-		{"permission denied", http.StatusForbidden, false},
-		{"lost response", 0, false},
-		{"second upload rejected", http.StatusUnauthorized, true},
-		{"published", http.StatusCreated, false},
+		{"deleted upload", http.StatusConflict, false, nil},
+		{"expired credential", http.StatusUnauthorized, false, nil},
+		{"permission denied", http.StatusForbidden, false, nil},
+		{"lost response", 0, false, nil},
+		{"second upload rejected", http.StatusUnauthorized, true, nil},
+		{"published", http.StatusCreated, false, nil},
+		{"maximum filename published", http.StatusCreated, false, []string{longName}},
+		{"maximum filename batch rejected", http.StatusConflict, false, []string{"first.txt", longName}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			originals := map[string][]byte{"first.txt": []byte("first original\x00bytes"), "second.txt": []byte("second original")}
-			for name, data := range originals {
+			filenames := tc.filenames
+			if filenames == nil {
+				filenames = []string{"first.txt", "second.txt"}
+			}
+			originals := make(map[string][]byte, len(filenames))
+			for i, name := range filenames {
+				data := fmt.Appendf(nil, "attachment %d\x00original bytes", i+1)
+				originals[name] = data
 				if err := os.WriteFile(name, data, 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -46,6 +56,18 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 					json.NewEncoder(w).Encode(map[string]any{"id": issueID, "identifier": "TST-1"})
 				case r.Method == "POST" && r.URL.Path == "/api/upload-file":
 					upload := uploads.Add(1)
+					file, header, err := r.FormFile("file")
+					if err != nil {
+						t.Errorf("read upload %d: %v", upload, err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					defer file.Close()
+					data, err := io.ReadAll(file)
+					if err != nil || int(upload) > len(filenames) ||
+						header.Filename != filenames[upload-1] || !bytes.Equal(data, originals[header.Filename]) {
+						t.Errorf("upload %d changed the filename or bytes: %v", upload, err)
+					}
 					if tc.failUpload && upload == 2 {
 						w.WriteHeader(http.StatusUnauthorized)
 						json.NewEncoder(w).Encode(map[string]any{"error": "credential expired"})
@@ -90,7 +112,7 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, name := range []string{"first.txt", "second.txt"} {
+			for _, name := range filenames {
 				if err := cmd.Flags().Set("attachment", name); err != nil {
 					t.Fatal(err)
 				}
@@ -121,7 +143,8 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.status == http.StatusCreated {
-				if runErr != nil || posts.Load() != 1 || !strings.Contains(diagnostic, "Comment added") || len(dirs) != 0 {
+				if runErr != nil || int(uploads.Load()) != len(filenames) || posts.Load() != 1 ||
+					!strings.Contains(diagnostic, "Comment added") || len(dirs) != 0 {
 					t.Fatalf("publication result: err=%v posts=%d diagnostic=%s retained=%v", runErr, posts.Load(), diagnostic, dirs)
 				}
 				return
@@ -133,7 +156,7 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 				t.Fatal("posted after failed upload")
 			}
 			if !tc.failUpload && posts.Load() != 1 {
-				t.Fatal("did not attempt publication exactly once")
+				t.Fatalf("did not attempt publication exactly once: %v", runErr)
 			}
 			if len(dirs) != 1 {
 				t.Fatalf("stdin body and files were not retained: %v", dirs)
@@ -147,17 +170,15 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 				t.Fatalf("lost authored body: %v", err)
 			}
 			// Preserve file bytes even if the original is removed after rejection.
-			for name, want := range originals {
+			for i, name := range filenames {
+				want := originals[name]
 				got, err := os.ReadFile(name)
 				if err != nil || !bytes.Equal(got, want) {
 					t.Fatalf("changed original %s", name)
 				}
 				os.Remove(name)
-				copies, err := filepath.Glob(filepath.Join(dir, "attachments", "*-"+name))
-				if err != nil || len(copies) != 1 {
-					t.Fatalf("lost recoverable file %s", name)
-				}
-				got, err = os.ReadFile(copies[0])
+				saved := filepath.Join(dir, "attachments", fmt.Sprintf("%03d", i+1), name)
+				got, err = os.ReadFile(saved)
 				if err != nil || !bytes.Equal(got, want) {
 					t.Fatalf("changed saved file %s", name)
 				}
@@ -171,12 +192,17 @@ func TestCommentAttachmentPublicationRecovery(t *testing.T) {
 			if err != nil || json.Unmarshal(data, &receipt) != nil {
 				t.Fatalf("no publication receipt: %v", err)
 			}
-			wantIDs := 2
+			wantIDs := len(filenames)
 			if tc.failUpload {
 				wantIDs = 1
 			}
 			if receipt.IssueID != issueID || receipt.ParentID != parentID || len(receipt.AttachmentIDs) != wantIDs {
 				t.Fatalf("recovery lost target or uploaded receipts: %+v", receipt)
+			}
+			for i, id := range receipt.AttachmentIDs {
+				if want := fmt.Sprintf("upload-%d", i+1); id != want {
+					t.Errorf("receipt attachment %d = %q, want %q", i+1, id, want)
+				}
 			}
 			filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
 				if err != nil {
